@@ -25,7 +25,7 @@ const (
 )
 
 // Version_patch identifies the scanner fork patch level.
-var Version_patch byte = 4
+var Version_patch byte = 5
 
 var (
 	build    = "Custom"
