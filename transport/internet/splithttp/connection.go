@@ -23,7 +23,8 @@ func (c *splitConn) Read(b []byte) (int, error) {
 }
 
 func (c *splitConn) Close() error {
-	// Close streams before onClose(): CloseConnections only frees idle conns.
+	// Close streams before onClose() so idle connections are released only
+	// after the stream is fully done.
 	err := c.writer.Close()
 	err2 := c.reader.Close()
 

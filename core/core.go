@@ -15,14 +15,17 @@ import (
 	"runtime/debug"
 
 	"github.com/xtls/xray-core/common/serial"
+	"github.com/xtls/xray-core/common/version"
 )
 
-var (
-	Version_x byte = 26
-	Version_y byte = 10
-	Version_z byte = 29
-	Version_patch byte = 4
+const (
+	Version_x = version.Major
+	Version_y = version.Minor
+	Version_z = version.Patch
 )
+
+// Version_patch identifies the scanner fork patch level.
+var Version_patch byte = 4
 
 var (
 	build    = "Custom"

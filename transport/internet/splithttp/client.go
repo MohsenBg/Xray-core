@@ -13,7 +13,9 @@ import (
 	"github.com/apernet/quic-go/http3"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
+	xctx "github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/http2"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/signal/done"
 )
@@ -31,13 +33,15 @@ type DialerClient interface {
 
 // implements splithttp.DialerClient in terms of direct network connections
 type DefaultDialerClient struct {
+	ctx             context.Context
+	cancel          context.CancelFunc
 	transportConfig *Config
 	client          *http.Client
 	closed          atomic.Bool
-	httpVersion     string
-	// pool of net.Conn, created using dialUploadConn
+
+	// Raw HTTP/1.1 connections for packet-up.
 	uploadRawPool  *sync.Pool
-	dialUploadConn func(ctxInner context.Context) (net.Conn, error)
+	dialUploadConn http2.DialFunc
 }
 
 func (c *DefaultDialerClient) IsClosed() bool {
@@ -61,23 +65,16 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	if body != nil {
 		method = c.transportConfig.GetNormalizedUplinkHTTPMethod() // stream-up/one
 	}
-
-	reqCtx, cancelRequest := context.WithCancel(context.WithoutCancel(ctx))
-	isConnectionEstablished := false
-	defer func() {
-		if !isConnectionEstablished {
-			cancelRequest()
-		}
-	}()
-
+	reqCtx, cancelReq := xctx.ContextWithParents(context.WithoutCancel(ctx), c.ctx)
 	req, err := http.NewRequestWithContext(reqCtx, method, url, body)
 	if err != nil {
+		cancelReq()
 		errors.LogInfoInner(ctx, err, "failed to create HTTP request for "+url)
 		return nil, nil, nil, err
 	}
 	c.transportConfig.FillStreamRequest(req, sessionId, "")
 
-	wrc = &WaitReadCloser{wait: done.New()}
+	wrc = &WaitReadCloser{wait: done.New(), cancel: cancelReq}
 	go func() {
 		resp, err := c.client.Do(req)
 		if err != nil {
@@ -106,23 +103,35 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	select {
 	case <-gotConn.Wait():
 	case <-ctx.Done():
-		cancelRequest()
+		cancelReq()
 		<-gotConn.Wait()
 		return nil, nil, nil, errors.New("dial canceled").Base(ctx.Err())
 	}
-	isConnectionEstablished = true
 	return
 }
 
 func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
 	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
-	req, err := http.NewRequestWithContext(context.WithoutCancel(ctx), method, url, nil)
+	reqCtx, cancelReq := xctx.ContextWithParents(context.WithoutCancel(ctx), c.ctx)
+	req, err := http.NewRequestWithContext(reqCtx, method, url, nil)
 	if err != nil {
+		cancelReq()
 		return err
 	}
 	c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
 
-	if c.httpVersion != "1.1" {
+	dialH1 := c.dialUploadConn
+	if t, ok := c.client.Transport.(*http2.ALPNTransport); ok {
+		dialH1, err = t.HTTP1Dialer(req.Context())
+		if err != nil {
+			c.closed.Store(true)
+			cancelReq()
+			return err
+		}
+	}
+
+	if dialH1 == nil {
+		defer cancelReq()
 		resp, err := c.client.Do(req)
 		if err != nil {
 			c.closed.Store(true)
@@ -136,6 +145,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			return errors.New("bad status code:", resp.Status)
 		}
 	} else {
+		// HTTP/1.1 upload connections are pooled across PostPacket calls, so do not cancel reqCtx on return.
 		// stringify the entire HTTP/1.1 request so it can be
 		// safely retried. if instead req.Write is called multiple
 		// times, the body is already drained after the first
@@ -151,7 +161,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 			uploadConn = c.uploadRawPool.Get()
 			newConnection := uploadConn == nil
 			if newConnection {
-				newConn, err := c.dialUploadConn(context.WithoutCancel(ctx))
+				newConn, err := dialH1(reqCtx)
 				if err != nil {
 					return err
 				}
@@ -194,8 +204,23 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 	return nil
 }
 
-// HTTP/1.1 and HTTP/2 will close itself, we only handle HTTP/3 here
 func (c *DefaultDialerClient) Close() error {
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.uploadRawPool != nil {
+		for {
+			v := c.uploadRawPool.Get()
+			if v == nil {
+				break
+			}
+			switch conn := v.(type) {
+			case net.Conn:
+				_ = conn.Close()
+			}
+		}
+	}
+	c.client.CloseIdleConnections()
 	transport := c.client.Transport
 	if h3Transport, ok := transport.(*http3.Transport); ok {
 		return h3Transport.Close()
@@ -203,37 +228,9 @@ func (c *DefaultDialerClient) Close() error {
 	return nil
 }
 
-// CloseConnections closes all connections owned by this client:
-// H1 raw upload connections, idle H1/H2 transport connections, and QUIC.
-// It is only safe to call when no stream using this client is still running.
-//
-// Upstream normally keeps pooled connections alive until their timeout.
-// BGScan creates a client per IP, so connections should be released
-// immediately when the IP scan finishes.
-func (c *DefaultDialerClient) CloseConnections() error {
-	if c.uploadRawPool != nil {
-		for {
-			v := c.uploadRawPool.Get()
-			if v == nil {
-				break
-			}
-
-			switch conn := v.(type) {
-			case net.Conn:
-				_ = conn.Close()
-			}
-		}
-	}
-
-	// Close idle H1/H2 connections managed by the standard transport.
-	c.client.CloseIdleConnections()
-
-	// Close H3/QUIC connections.
-	return c.Close()
-}
-
 type WaitReadCloser struct {
 	wait   *done.Instance
+	cancel context.CancelFunc
 	reader atomic.Pointer[io.ReadCloser]
 }
 
@@ -260,6 +257,9 @@ func (w *WaitReadCloser) Read(b []byte) (int, error) {
 
 func (w *WaitReadCloser) Close() error {
 	w.wait.Close()
+	if w.cancel != nil {
+		w.cancel()
+	}
 	if p := w.reader.Swap(nil); p != nil {
 		return (*p).Close()
 	}
